@@ -1,0 +1,61 @@
+# Build
+GroundStation/build/
+GroundStation/dist/
+GroundStation/*.spec
+*.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# Arduino build
+**/build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Large CAD files
+*.3mf
+*.SLDPRT
+*.SLDASM
+*.SLDDRW
+*.STEP
+*.DWG
+*.dxf
+
+# Large docs (exclude all PDFs except source code)
+Doc/*.pdf
+Doc/**/*.pdf
+Doc/*.docx
+Doc/**/*.docx
+Doc/*.xlsx
+Doc/**/*.xlsx
+
+# Doc submodules (git repos inside doc)
+Doc/ESP32XIAO/Seeed_Arduino_Sketchbook/
+Doc/ESP32XIAO/micropython_xiao_esp32c3/
+Doc/ESP32XIAO/XIAO_ESP32C3_*.html
+Doc/ESP32XIAO/XIAO_*.pdf
+Doc/ESP32XIAO/*.pdf
+
+# LoRa doc package (contains PDFs, RARs, binaries)
+Doc/LoRa/
+
+# Archives
+*.rar
+*.zip
+*.7z
+
+# ESP32 binaries
+*.elf
+# Allow specific firmware bins if small
+Doc/**/*.bin
+!Doc/ESP32XIAO/ESP32-C3_Factory_Firmware.bin
+
+# Temp
+*.tmp
+*.bak
+
+# IDE
+.vscode/
