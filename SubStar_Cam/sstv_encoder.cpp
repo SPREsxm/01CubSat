@@ -10,7 +10,6 @@
 //  使用 PCW 高 8 位索引 SinTableX (256 项)
 //=============================================================================
 #include "sstv_encoder.h"
-#include <JPEGDecoder.h>
 
 // ── Sine Table (from Doc/SSTV-Solution/sin256.h, -4.4dB level) ────────
 // Using SinTableH for full amplitude
@@ -64,7 +63,7 @@ static uint16_t  g_width = 0;
 static uint16_t  g_height = 0;
 
 static sstv_output_cb_t output_cb = nullptr;
-static uint8_t  pcm_chunk[SSTV_PCM_BUFFER_SIZE];
+static uint8_t  *pcm_chunk = nullptr;    // Allocated in PSRAM by sstv_init()
 static size_t   pcm_pos = 0;
 static uint8_t  encode_state = SSTV_STATE_IDLE;
 
@@ -203,7 +202,23 @@ static void sstv_scan_line(bool chroma, double pixel_time_us,
 // ── Public API ─────────────────────────────────────────────────────────
 
 bool sstv_init() {
-  D_PRINTLN("[SSTV] Robot36 encoder ready");
+  // Allocate PCM chunk buffer in PSRAM (512KB in DRAM overflows XIAO's 320KB)
+  if (!pcm_chunk) {
+    pcm_chunk = (uint8_t *)heap_caps_malloc(SSTV_PCM_BUFFER_SIZE,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pcm_chunk) {
+      // Fallback: half size in internal RAM
+      D_PRINTLN("[SSTV] PSRAM alloc failed, falling back to IRAM (half size)");
+      pcm_chunk = (uint8_t *)malloc(SSTV_PCM_BUFFER_SIZE / 2);
+    }
+    if (!pcm_chunk) {
+      D_PRINTLN("[SSTV] PCM buffer alloc FAILED");
+      return false;
+    }
+  }
+  D_PRINTF("[SSTV] PCM buffer: %u KB in %s\n",
+           SSTV_PCM_BUFFER_SIZE / 1024,
+           esp_ptr_external_ram(pcm_chunk) ? "PSRAM" : "IRAM");
   return true;
 }
 

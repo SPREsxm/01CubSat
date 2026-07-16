@@ -1,6 +1,9 @@
 # 地面站 Python 依赖
 # pip install -r requirements.txt
 
-pyserial>=3.5         # LoRa 串口通信
-numpy>=1.24            # 数值计算
-Pillow>=10.0           # 图像处理 (SSTV 解码后显示)
+pyserial>=3.5              # LoRa 串口通信
+numpy>=1.24                 # 数值计算 (SSTV 解码 FFT, 姿态解算)
+Pillow>=10.0                # 图像处理 (SSTV 图像生成/显示)
+sounddevice>=0.4            # 虚拟声卡音频采集 (VB-Cable / SDRSharp)
+opencv-python>=4.8          # 双目视觉: 标定/校正/特征匹配/稠密视差
+opencv-contrib-python>=4.8  # 双目视觉: WLS 视差滤波 (ximgproc 模块)

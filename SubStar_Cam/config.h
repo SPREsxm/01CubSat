@@ -10,7 +10,7 @@
 
 // ── Sub-Star Identity ──────────────────────────────────────────────────
 #ifndef SUBSTAR_ID
-  #define SUBSTAR_ID   0x01       // 0x01=左, 0x02=右 (编译时修改!)
+  #define SUBSTAR_ID   0x02       // 0x01=左, 0x02=右 (编译时修改!)
 #endif
 
 #define SUBSTAR_NAME   (SUBSTAR_ID == 0x01 ? "SUB-L" : "SUB-R")

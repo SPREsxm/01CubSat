@@ -41,7 +41,8 @@
         ║  │        ESP32-S3 MainStar_Host (1U)             │  ║
         ║  │                                                │  ║
         ║  │  ┌──────────┐  ┌──────────┐  ┌─────────────┐  │  ║
-        ║  │  │ 4 Sensors │  │ Servo    │  │ DX-LR03     │  │  ║
+        ║  │  │ 十轴IMU+
+             电流电压传感器│ │ Servo    │  │ DX-LR03     │  │  ║
         ║  │  │ (I2C Bus) │  │ (PWM 舵机)│  │ LoRa Module │  │  ║
         ║  │  └──────────┘  └────┬─────┘  └─────────────┘  │  ║
         ║  │                     │ 滑轨                       │  ║
@@ -66,7 +67,7 @@
 
 | 序号 | 功能 | 实现位置 | 状态 |
 |------|------|----------|------|
-| 1 | **生命状态监控** — MPU6050+BMP280+QMC5883L+INA219 四传感器 10Hz 采集 | ESP32-CAM → UART → 主星 | ✅ |
+| 1 | **姿态/环境监控** — 10轴IMU (加速度×3+陀螺×3+磁力×3+气压×1) I2C 直连主星 | 主星 I2C (0x23) | ✅ |
 | 2 | **LoRa 遥测下行** — 24B 压缩二进制帧, 433MHz, SF12, 10s 间隔 | 主星 DX-LR03 | ✅ |
 | 3 | **LoRa 命令上行** — 地面站控制滑轨/拍照/电源模式/复位 | 主星 DX-LR03 | ✅ |
 | 4 | **SSTV 图像传输** — RGB565 拍照 → Robot36 编码 → PCM 音频 → UHF FM 下传 | 伴星→WiFi→主星→SA818S | ✅ |
@@ -86,6 +87,11 @@
 E:\PROJECT\01CubeSat/
 ├── SATELLITE_SYSTEM_DESIGN.md          # 本文档 — 系统功能设计总览
 ├── shared/protocol_spec.md             # 通信协议规范 v1.0 (权威文档)
+├── MainStar_CAM/                       # ESP32-CAM — 主星 WiFi 测试 (临时)
+│   ├── MainStar_CAM_WiFi.ino           # WiFi AP + TCP + IMU
+│   ├── config.h, comm_wifi.h/.cpp      # WiFi 配置 + Raw Socket TCP
+│   ├── audio_out.h/.cpp                # LEDC 音频输出
+│   └── imu_10dof.h/.cpp                # 10轴 IMU 驱动
 ├── MainStar_Host/                      # ESP32S3 — 主星上位机 (Arduino)
 │   ├── MainStar_Host.ino               # 主程序
 │   ├── config.h, protocol.h/.cpp       # 配置 + 协议编解码
@@ -99,11 +105,10 @@ E:\PROJECT\01CubeSat/
 │   ├── SubStar_Cam.ino                 # 主程序
 │   ├── config.h                        # 配置
 │   ├── sstv_encoder.h/.cpp             # Robot36 SSTV 编码器
-│   ├── camera_task.h                   # 摄像头 + TF 卡驱动
 │   └── 3MF/                            # 3D 打印模型
-├── CubeSat_Sensors/                    # ESP32-CAM — 传感器采集板
-│   ├── CubeSat_Sensors.ino             # 四传感器 10Hz 采集
-│   └── README.md                       # 传感器硬件文档
+├── CubeSat_Sensors/                    # [已废弃] ESP32-CAM — 旧传感器板
+│   ├── CubeSat_Sensors.ino             # MPU6050+BMP280+QMC+INA219 (不再使用)
+│   └── README.md
 ├── GroundStation/                      # PC 地面站 (Python)
 │   ├── groundstation.py                # Tkinter HMI 主程序
 │   ├── protocol.py                     # Python 协议镜像实现
@@ -123,11 +128,11 @@ E:\PROJECT\01CubeSat/
 | 组件 | 型号 | 接口 | 用途 |
 |------|------|------|------|
 | 上位机 | ESP32-S3 Dev Module | — | 系统主控 |
-| 传感器板 | ESP32-CAM + 4×I2C 传感器 | UART0 (115200) | 姿态/环境/电源监测 |
+| 10轴 IMU | YbImu (0x23) | I2C (SDA/SCL) | 加速度×3+陀螺×3+磁力×3+气压×1 |
+| 电流/电压 | INA219 (0x40) | I2C (同总线) | 电源监测 |
 | LoRa 模块 | DX-LR03-433T30D | UART2 (9600) | 遥测/命令 |
 | UHF 模块 | SA818S | UART1 (9600) + PTT GPIO | SSTV 音频下传 |
 | 滑轨舵机 | PWM 舵机 (50Hz) | LEDC GPIO13 | 伴星收放 |
-| 电源 | 5V / 电池 | INA219 (I2C) | 电压/电流监测 |
 
 ### 2.2 伴星 ×2 (1U 各一)
 
@@ -141,10 +146,11 @@ E:\PROJECT\01CubeSat/
 ### 2.3 通信接口汇总
 
 ```
-ESP32-CAM ──UART0(115200)──→ ESP32-S3 主星    (传感器 CSV 数据)
-地面站    ←──LoRa(433MHz)──→ ESP32-S3 主星    (遥测/命令, SF12 244bps)
-地面站    ←──UHF(433MHz)──── ESP32-S3 主星    (SSTV 音频 FM, SA818S)
-伴星×2    ←──WiFi(2.4GHz)──→ ESP32-S3 主星    (TCP 8000 命令/心跳, TCP 8001 PCM 音频)
+10轴IMU  ──I2C(0x23)────── 主星 ESP32-S3    (姿态/环境: 加+陀+磁+气压)
+INA219   ──I2C(0x40)────── 主星 ESP32-S3    (电源: 电压+电流+功率)
+地面站   ←──LoRa(433MHz)──→ 主星 ESP32-S3    (遥测/命令, SF12 244bps)
+地面站   ←──UHF(433MHz)──── 主星 ESP32-S3    (SSTV 音频 FM, SA818S)
+伴星×2   ←──WiFi(2.4GHz)──→ 主星 ESP32-S3    (TCP 8000 JSON, TCP 8001 PCM)
 ```
 
 ---
@@ -159,8 +165,9 @@ ESP32-CAM ──UART0(115200)──→ ESP32-S3 主星    (传感器 CSV 数据)
 
 | 文件 | 功能 | 状态 |
 |------|------|------|
-| `MainStar_Host.ino` | 主循环: 传感器解析 → 遥测调度 → 命令处理 → WiFi管理 → 音频监控 → LED心跳 | ✅ |
+| `MainStar_Host.ino` | 主循环: IMU读取 → 遥测调度 → 命令处理 → WiFi管理 → 音频监控 → LED心跳 | ✅ |
 | `config.h` | 引脚定义、阈值、AP配置、调试宏 | ✅ |
+| `imu_10dof.h/.cpp` | 10轴IMU驱动: I2C(0x23) 寄存器读写, accel/gyro/mag/baro/euler/quat | ✅ |
 | `protocol.h/.cpp` | LoRa 二进制协议: CRC16, 帧编解码, 遥测打包/解包 | ✅ |
 | `comm_lora.h/.cpp` | DX-LR03 LoRa 驱动: AT命令, 模式切换, 参数配置 | ✅ |
 | `comm_uhf.h/.cpp` | SA818S UHF 驱动: AT命令, PTT控制, SSTV TX | ✅ |
@@ -169,14 +176,16 @@ ESP32-CAM ──UART0(115200)──→ ESP32-S3 主星    (传感器 CSV 数据)
 | `servo_ctrl.h/.cpp` | 滑轨舵机 PWM 控制: mm↔角度换算, 斜坡运动 | ✅ |
 | `power_mgr.h` | 电源管理状态机: 4级状态 + 滞回 + 去抖 + 过流保护 | ✅ |
 
-> **注意**: `servo_ctrl` 和 `power_mgr` 模块代码已完整实现, 但在 `MainStar_Host.ino` 中的 `#include` 被注释掉 (标记 "Phase 6-7"), 尚未接入主循环。
+> **Phase 6-7 已完成** (2026-07-15): `servo_ctrl` 和 `power_mgr` 已接入 `MainStar_Host.ino` 主循环。
 
 ### 3.2 主循环 (loop) 逻辑
 
 ```
-loop() @ ~500Hz:
-  ├─ 1. 读取 ESP32-CAM 传感器数据 (UART0 帧解析)
-  │     └─ 解析 CSV → 填充 TelemetryFast 结构体
+loop() @ ~50Hz:
+  ├─ 1. 读取传感器 (共享 I2C 总线)
+  │     ├─ 10轴 IMU (0x23): accel×3 + gyro×3 + mag×3 + baro (姿态/环境)
+  │     └─ INA219 (0x40): 电压+电流+功率 (电源监测)
+  │     └─ 填充 TelemetryFast 结构体
   ├─ 2. 读取 LoRa 地面站命令 (UART2 + 协议帧解析)
   │     └─ CMD_DEPLOY/CMD_RETRACT → 控制滑轨
   │     └─ CMD_CAPTURE → JSON命令 → WiFi → 伴星拍照
@@ -187,7 +196,7 @@ loop() @ ~500Hz:
   ├─ 4. 音频播放监控 (缓冲区就绪 → UHF TX ON → 播放 → 完成 → UHF TX OFF)
   ├─ 5. 遥测发送 (10s 正常 / 30s 低功耗 / 120s 紧急)
   ├─ 6. LED 心跳 (500ms 正常 / 1000ms 低功耗 / 2000ms 紧急)
-  └─ 7. 传感器看门狗 (30s 无数据 → 标记异常)
+  └─ 7. IMU 看门狗 (30s 无数据 → 标记异常)
 ```
 
 ### 3.3 命令处理 (handle_loRa_command)
@@ -633,14 +642,14 @@ Offset  Field             Type      说明
 | Python 协议库 | `GroundStation/protocol.py` | 100% | CRC16, 帧编解码, LoRaInterface, 自测 |
 | 地面站 HMI | `GroundStation/groundstation.py` | 100% | Tkinter 工控暗色主题, 线程安全, CSV日志 |
 | 通信协议规范 | `shared/protocol_spec.md` | 100% | v1.0 权威文档 |
+| 舵机接入主循环 | `MainStar_Host.ino` | 100% | `servo_init()` + `servo_move_to()` 接入 CMD_DEPLOY/CMD_RETRACT |
+| 电源管理接入 | `MainStar_Host.ino` | 100% | `power_update()` 在传感器回调中调用, 遥测标记 + LED 心跳 + 遥测间隔自适应 |
+| PSRAM 缓冲区迁移 | `sstv_encoder.cpp` | 100% | 512KB PCM chunk 从静态 DRAM 迁移到 `heap_caps_malloc(SPIRAM)` |
 
 ### 🔲 待实现
 
 | 功能 | 位置 | 说明 |
 |------|------|------|
-| **舵机接入主循环** | `MainStar_Host.ino:26` | `#include "servo_ctrl.h"` 被注释, `servo_init()`/`servo_move_to()` 已写好但未调用 |
-| **电源管理接入** | `MainStar_Host.ino:27` | `#include "power_mgr.h"` 被注释, `power_update()` 从未被调用 |
-| **CMD_CAPTURE 接舵机** | `MainStar_Host.ino:164,174` | `servo_deploy()`/`servo_retract()` 调用被注释 (标记 "Phase 6") |
 | **双目同步拍照** | `MainStar_Host.ino` + `SubStar_Cam.ino` | `CAP_FLAG_STEREO` (0x04) 标志已定义但未实现同步触发逻辑 |
 | **双目测距算法** | 地面站 | 立体匹配 (SGBM/BM) + 三角测距 Z=f×B/d |
 | **OV3660 相机标定** | 标定流程 | 棋盘格 → 内参矩阵 + 畸变系数 |
@@ -653,6 +662,7 @@ Offset  Field             Type      说明
 | **ESP32-CAM SSTV 直传** | `Doc/SSTV-Solution/esp32-cam-sstv-todo.ino` | 3 处 TODO: RGB→YUV, PCW查表, SSTV时序排序 |
 | **SSTV 自动解码** | `GroundStation/groundstation.py` | 未内置 SSTV 解码器, 需外部工具 (QSSTV/MMSSTV) |
 | **图像拼接** | 地面站 | 左右图像配准 + 拼接 |
+| **servo_move_to 非阻塞化** | `servo_ctrl.cpp` | 当前为阻塞 delay(50ms/step), 全行程 ~1.5s 阻塞主循环 |
 
 ---
 
@@ -663,4 +673,4 @@ Offset  Field             Type      说明
 ---
 
 *最后更新: 2026-07-15*  
-*编译状态: ⚠️ 已修复编译错误, 待烧录验证*
+*编译状态: ✅ MainStar_Host 编译通过 (Phase 6-7 已完成) | ✅ SubStar_Cam 编译通过 (LED_BUILTIN + PSRAM 修复)*

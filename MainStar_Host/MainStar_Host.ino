@@ -1,8 +1,8 @@
 //=============================================================================
-//  MainStar_Host.ino — 1U CubeSat 主星 ESP32S3 主机
+//  MainStar_Host.ino — 1U CubeSat 主星 ESP32S3 主机  v0.2.0
 //
 //  功能:
-//  1. 接收 ESP32-CAM 传感器 CSV 数据 (UART0, 115200)
+//  1. 10轴 IMU + INA219 直读 (I2C) — 替代旧 ESP32-CAM 传感器板
 //  2. LoRa 遥测下行 + 命令上行 (DX-LR03-433T30D, UART2, 9600)
 //  3. SSTV 音频中继 (WiFi ← 伴星 → LEDC PWM → SA818S UHF)
 //  4. WiFi AP 管理左右伴星 (TCP 8000/8001)
@@ -10,157 +10,107 @@
 //  6. 电源管理状态机 (INA219 电压/电流)
 //
 //  硬件: ESP32S3 Dev Module
-//  依赖: ArduinoJson
+//  依赖: Adafruit_INA219
 //=============================================================================
 
 #include "config.h"
+#include "imu_10dof.h"
 #include "protocol.h"
 #include "comm_lora.h"
 #include "comm_uhf.h"
 #include "comm_wifi.h"
 #include "audio_out.h"
-#include <ArduinoJson.h>
-
-// ── Phase 6-7: Servo & Power Management ────────────────────────────────
 #include "servo_ctrl.h"
 #include "power_mgr.h"
+#include <Adafruit_INA219.h>
 
-// ── Global State ────────────────────────────────────────────────────────
-static uint8_t  telem_seq = 0;          // LoRa packet sequence
-static uint32_t last_telem_ms = 0;      // Last telemetry TX time
-static uint32_t last_sensor_ms = 0;     // Last sensor line received
+// ── INA219 (电源监测, I2C 0x40) ──────────────────────────────────────
+static Adafruit_INA219 ina;
+static bool ina_ok = false;
 
-static TelemetryFast telem = {};        // Current telemetry snapshot
-static uint8_t      telem_buf[32];      // Packed telemetry buffer
-static uint8_t      cmd_buf[PROTO_MAX_PAYLOAD];  // Command payload buffer
+// ── 传感器数据 ───────────────────────────────────────────────────────
+static IMUData       imu;
+static TelemetryFast telem  = {};
+static uint8_t       telem_buf[32];
+static uint8_t       cmd_buf[PROTO_MAX_PAYLOAD];
+static uint8_t       telem_seq = 0;
+static uint32_t      last_telem_ms = 0;
+static uint32_t      last_sensor_ms = 0;
 
-static uint8_t  power_state = POWER_NORMAL;
+// ── 读取所有传感器 → 填充 TelemetryFast ──────────────────────────────
+static void read_sensors() {
+  bool imu_ok = imu_read_all(imu);
+  float busV = 0, curr = 0, pwr = 0;
 
-// ── Sensor Data Parser ─────────────────────────────────────────────────
-// ESP32-CAM sends framed CSV: [STX:0xAA][LEN][TYPE:0x01][SEQ:2B][CSV][CRC8][ETX:0x55]
-static char    sensor_line[256];
-static size_t  sensor_pos = 0;
-static bool    sensor_synced = false;
-static uint8_t sensor_frame_len = 0;
-
-static void parse_sensor_byte(uint8_t b) {
-  if (!sensor_synced) {
-    if (b == 0xAA) {
-      sensor_synced = true;
-      sensor_pos = 0;
-    }
-    return;
+  if (ina_ok) {
+    busV = ina.getBusVoltage_V();
+    curr = ina.getCurrent_mA();
+    pwr  = ina.getPower_mW();
   }
 
-  if (sensor_pos == 0) {
-    // LEN byte
-    sensor_frame_len = b;
-    sensor_pos++;
-  } else if (sensor_pos <= sensor_frame_len) {
-    // Payload (TYPE + SEQ + CSV data)
-    if (sensor_pos == 1) {
-      // TYPE byte — verify it's 0x01 (sensor data)
-      if (b != 0x01) {
-        sensor_synced = false;
-        return;
-      }
-    } else if (sensor_pos >= 4) {
-      // CSV data starts at byte 4 (after TYPE + SEQ 2B)
-      size_t csv_idx = sensor_pos - 4;
-      if (csv_idx < sizeof(sensor_line) - 1) {
-        sensor_line[csv_idx] = (char)b;
-        sensor_line[csv_idx + 1] = '\0';
-      }
-    }
-    sensor_pos++;
-  } else {
-    // CRC8 + ETX
-    if (b == 0x55) {
-      // Frame complete — parse CSV
-      parse_sensor_csv();
-    }
-    sensor_synced = false;
-    sensor_pos = 0;
-  }
-}
-
-static void parse_sensor_csv() {
-  // CSV format: seq,ax(g),ay(g),az(g),gx,gz,gy,temp(C),pressure(hPa),mx,my,mz(uT),busV(V),current(mA),power(mW)
   last_sensor_ms = millis();
+  if (!imu_ok) return;  // IMU 是必须的
 
-  // Use sscanf to extract key fields
-  uint32_t seq;
-  float ax, ay, az, gx, gy, gz, temp_mpu, pressure, mx, my, mz, busV, current, power;
+  // ── 填充遥测 ─────────────────────────────────────────────────────
+  telem.busV_mV    = (uint16_t)(busV * 1000.0f);
+  telem.current_mA = (int16_t)curr;
+  telem.power_mW   = (int16_t)pwr;
 
-  int n = sscanf(sensor_line,
-                 "%u,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
-                 &seq,
-                 &ax, &ay, &az,
-                 &gx, &gy, &gz,
-                 &temp_mpu,
-                 &pressure,
-                 &mx, &my, &mz,
-                 &busV, &current, &power);
+  // 加速度 (g)
+  telem.accelX_g1000 = (int16_t)(imu.accel[0] * 1000.0f);
+  telem.accelY_g1000 = (int16_t)(imu.accel[1] * 1000.0f);
+  telem.accelZ_g1000 = (int16_t)(imu.accel[2] * 1000.0f);
 
-  if (n >= 12) {
-    telem.busV_mV    = (n >= 13) ? (uint16_t)(busV * 1000.0f) : 0;
-    telem.current_mA = (n >= 14) ? (int16_t)current : 0;
-    telem.power_mW   = (n >= 15) ? (int16_t)power : 0;
+  // 陀螺仪 Z 轴 (dps × 10)
+  telem.gyroZ_dps10 = (int16_t)(imu.gyro[2] * 57.29578f * 10.0f);  // rad→deg→dps×10
 
-    // Update power management FSM with new readings (use raw CSV values)
-    power_update((n >= 13) ? busV : 0.0f,
-                 (n >= 14) ? current : 0.0f,
-                 (n >= 15) ? power : 0.0f);
+  // 气压 (hPa × 10) — baro[2] = Pa, /100 = hPa
+  telem.pressure_hPa10 = (uint16_t)(imu.baro[2] / 10.0f);
 
-    // Populate telemetry status flags
-    telem.flags = 0;
-    uint8_t pwr = power_get_state();
-    if (pwr >= PWR_WARNING)                telem.flags |= STAT_LOW_BATT;
-    if (pwr >= PWR_EMERGENCY)              telem.flags |= STAT_EMERGENCY;
-    if (wifi_client_count() > 0)           telem.flags |= STAT_WIFI_UP;
-    if (audio_get_state() == AUDIO_PLAYING) telem.flags |= STAT_SSTV_TX;
-    if (servo_is_moving())                 telem.flags |= STAT_SERVO_MOVING;
+  // 温度 (℃ × 10)
+  telem.temp_C10 = (int16_t)(imu.baro[1] * 10.0f);
 
-    telem.accelX_g1000   = (int16_t)(ax * 1000.0f);
-    telem.accelY_g1000   = (int16_t)(ay * 1000.0f);
-    telem.accelZ_g1000   = (int16_t)(az * 1000.0f);
-    telem.gyroZ_dps10    = (int16_t)(gz * 10.0f);
-    telem.pressure_hPa10 = (n >= 10) ? (uint16_t)(pressure * 10.0f) : 0;
-    telem.temp_C10       = (n >= 9)  ? (int16_t)(temp_mpu * 10.0f) : 0;
+  // 磁航向 (简化: atan2(my, mx))
+  float heading = atan2f(imu.mag[1], imu.mag[0]) * 57.29578f;
+  if (heading < 0) heading += 360;
+  telem.heading_deg10 = (uint16_t)(heading * 10.0f);
 
-    // Compute magnetic heading from mx, my (simplified)
-    float heading_deg = 0;
-    if (n >= 11 && (mx != 0 || my != 0)) {
-      heading_deg = atan2f(my, mx) * 180.0f / PI;
-      if (heading_deg < 0) heading_deg += 360.0f;
-    }
-    telem.heading_deg10 = (uint16_t)(heading_deg * 10.0f);
+  // 状态标志
+  telem.flags = 0;
+  uint8_t pwr_state = power_get_state();
+  if (pwr_state >= PWR_WARNING)                telem.flags |= STAT_LOW_BATT;
+  if (pwr_state >= PWR_EMERGENCY)              telem.flags |= STAT_EMERGENCY;
+  if (wifi_client_count() > 0)                 telem.flags |= STAT_WIFI_UP;
+  if (audio_get_state() == AUDIO_PLAYING)      telem.flags |= STAT_SSTV_TX;
+  if (servo_is_moving())                       telem.flags |= STAT_SERVO_MOVING;
 
-    // Sub-star RSSI
-    const SubStarInfo *subL = wifi_get_substar(SUBSTAR_LEFT);
-    const SubStarInfo *subR = wifi_get_substar(SUBSTAR_RIGHT);
-    telem.subL_rssi = (subL && subL->online) ? (uint8_t)(abs(subL->rssi)) : 0;
-    telem.subR_rssi = (subR && subR->online) ? (uint8_t)(abs(subR->rssi)) : 0;
-    telem.servo_pos_mm = servo_get_position();
-  }
+  // 伴星 RSSI + 电压追踪
+  const SubStarInfo *subL = wifi_get_substar(SUBSTAR_LEFT);
+  const SubStarInfo *subR = wifi_get_substar(SUBSTAR_RIGHT);
+  telem.subL_rssi = (subL && subL->online) ? (uint8_t)(abs(subL->rssi)) : 0;
+  telem.subR_rssi = (subR && subR->online) ? (uint8_t)(abs(subR->rssi)) : 0;
+  // 同步伴星电压到 power_mgr (心跳在 comm_wifi 内部更新了 sub->voltage)
+  if (subL && subL->online) power_set_sub_voltage(1, subL->voltage);
+  if (subR && subR->online) power_set_sub_voltage(2, subR->voltage);
+
+  telem.servo_pos_mm = servo_get_position();
+
+  // ── 更新电源管理状态机 ──────────────────────────────────────────
+  power_update(busV, curr, pwr);
 }
 
-// ── Telemetry TX ───────────────────────────────────────────────────────
+// ── 遥测发送 ─────────────────────────────────────────────────────────
 static void send_telem_fast() {
   telemetry_pack(telem, telem_buf);
-
   uint8_t frame[PROTO_MAX_FRAME];
-  size_t frame_len = proto_build_frame(frame, sizeof(frame),
-                                       MSG_TELEM_FAST, telem_seq++,
-                                       telem_buf, TELEM_FAST_SIZE);
-  if (frame_len > 0) {
-    lora_send_frame(frame, frame_len);
-  }
+  size_t len = proto_build_frame(frame, sizeof(frame), MSG_TELEM_FAST,
+                                  telem_seq++, telem_buf, TELEM_FAST_SIZE);
+  if (len > 0) lora_send_frame(frame, len);
 }
 
-// ── Command Handler ────────────────────────────────────────────────────
-static void handle_loRa_command(uint8_t msg_type, const uint8_t *payload, size_t len) {
-  DEBUG_PRINTF("[CMD] Received type=0x%02X len=%u\n", msg_type, len);
+// ── LoRa 命令处理 ────────────────────────────────────────────────────
+static void handle_lora_cmd(uint8_t msg_type, const uint8_t *payload, size_t len) {
+  DEBUG_PRINTF("[CMD] type=0x%02X len=%u\n", msg_type, len);
 
   switch (msg_type) {
     case CMD_DEPLOY:
@@ -184,58 +134,62 @@ static void handle_loRa_command(uint8_t msg_type, const uint8_t *payload, size_t
         uint8_t flags = payload[0];
         DEBUG_PRINTF("[CMD] CAPTURE flags=0x%02X\n", flags);
 
-        if (flags & CAP_FLAG_LEFT) {
-          JsonDocument doc;
-          doc["cmd"] = "capture";
-          doc["res"] = (flags & CAP_FLAG_HIGHRES) ? "QVGA" : "QQVGA";
-          doc["qual"] = 8;
-          doc["sstv"] = (flags & CAP_FLAG_SSTV_TX) ? true : false;
-          String json;
-          serializeJson(doc, json);
-          wifi_send_cmd(SUBSTAR_LEFT, json.c_str());
+        // 权限检查: 电压不够 → 拒绝拍照
+        if (!power_camera_allowed()) {
+          DEBUG_PRINTF("[CMD] CAPTURE denied — low voltage (bus=%.1fV sub=[%.1f,%.1f]V)\n",
+                       power_get_voltage(),
+                       power_get_sub_voltage(1), power_get_sub_voltage(2));
+          break;
         }
 
-        if (flags & CAP_FLAG_RIGHT) {
-          JsonDocument doc;
-          doc["cmd"] = "capture";
-          doc["res"] = (flags & CAP_FLAG_HIGHRES) ? "QVGA" : "QQVGA";
-          doc["qual"] = 8;
-          doc["sstv"] = (flags & CAP_FLAG_SSTV_TX) ? true : false;
-          String json;
-          serializeJson(doc, json);
-          wifi_send_cmd(SUBSTAR_RIGHT, json.c_str());
+        if (flags & CAP_FLAG_STEREO) {
+          // ── 立体拍照: 先右后左 ─────────────────────────────────────
+          if (stereo_state != STEREO_IDLE) {
+            DEBUG_PRINTLN(F("[CMD] CAPTURE denied — stereo already in progress"));
+            break;
+          }
+          DEBUG_PRINTLN(F("[STEREO] Start: Right → Left"));
+          wifi_send_cmd(SUBSTAR_RIGHT,
+            "{\"cmd\":\"capture\",\"res\":\"QVGA\",\"qual\":8,\"sstv\":true}");
+          stereo_state = STEREO_RIGHT_WAIT;
+          stereo_start_ms = millis();
+        } else {
+          // ── 单星拍照 (实时 SSTV 或仅存 TF) ──────────────────────────
+          if (flags & CAP_FLAG_RIGHT) {
+            wifi_send_cmd(SUBSTAR_RIGHT,
+              (flags & CAP_FLAG_SSTV_TX)
+                ? "{\"cmd\":\"capture\",\"res\":\"QVGA\",\"qual\":8,\"sstv\":true}"
+                : "{\"cmd\":\"capture\",\"res\":\"QVGA\",\"qual\":8,\"sstv\":false}");
+          }
+          if (flags & CAP_FLAG_LEFT) {
+            wifi_send_cmd(SUBSTAR_LEFT,
+              (flags & CAP_FLAG_SSTV_TX)
+                ? "{\"cmd\":\"capture\",\"res\":\"QVGA\",\"qual\":8,\"sstv\":true}"
+                : "{\"cmd\":\"capture\",\"res\":\"QVGA\",\"qual\":8,\"sstv\":false}");
+          }
         }
       }
       break;
 
     case CMD_POWER_MODE:
       if (len >= 1) {
-        power_state = payload[0];
-        DEBUG_PRINTF("[CMD] POWER mode=%u\n", power_state);
-
-        if (power_state == POWER_CRITICAL) {
+        uint8_t mode = payload[0];
+        DEBUG_PRINTF("[CMD] POWER mode=%u\n", mode);
+        if (mode == POWER_LOW || mode == POWER_CRITICAL) {
+          // 低电量 → 通知伴星停止拍照 (通信不关)
           wifi_broadcast_cmd("{\"cmd\":\"sleep\"}");
-          wifi_shutdown();
-        } else if (power_state == POWER_WAKE) {
-          power_state = POWER_NORMAL;
-          wifi_restart();
         }
+        // WiFi 永远不关 — 不管什么模式通信都保留
       }
       break;
 
     case CMD_PING:
       {
-        AckPayload ack = { .ack_type = CMD_PING, .result = 0 };
-        uint8_t ack_buf[2];
-        ack_buf[0] = ack.ack_type;
-        ack_buf[1] = ack.result;
+        uint8_t ack_buf[2] = {CMD_PING, 0};
         uint8_t frame[PROTO_MAX_FRAME];
-        size_t frame_len = proto_build_frame(frame, sizeof(frame),
-                                             MSG_ACK, telem_seq++,
-                                             ack_buf, sizeof(ack_buf));
-        if (frame_len > 0) {
-          lora_send_frame(frame, frame_len);
-        }
+        size_t flen = proto_build_frame(frame, sizeof(frame), MSG_ACK,
+                                         telem_seq++, ack_buf, sizeof(ack_buf));
+        if (flen > 0) lora_send_frame(frame, flen);
       }
       break;
 
@@ -246,191 +200,191 @@ static void handle_loRa_command(uint8_t msg_type, const uint8_t *payload, size_t
       break;
 
     default:
-      DEBUG_PRINTF("[CMD] Unknown type 0x%02X\n", msg_type);
+      DEBUG_PRINTF("[CMD] Unknown 0x%02X\n", msg_type);
       break;
   }
 }
 
-// ── WiFi Callbacks ─────────────────────────────────────────────────────
-static void on_wifi_cmd(uint8_t sub_id, const char *json) {
-  // Handle ACK messages from sub-stars
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, json);
-  if (err) return;
+// ── 立体拍照状态机 ────────────────────────────────────────────────────
+#define STEREO_IDLE        0
+#define STEREO_RIGHT_WAIT  1   // 右星 SSTV 进行中
+#define STEREO_LEFT_WAIT   2   // 左星 SSTV 进行中
+static uint8_t  stereo_state = STEREO_IDLE;
+static uint32_t stereo_start_ms = 0;
+#define STEREO_TIMEOUT_MS  90000  // 90s = 2×36s SSTV + 余量
 
-  const char *type = doc["type"];
-  if (type && strcmp(type, "ack") == 0) {
-    const char *status = doc["status"];
-    DEBUG_PRINTF("[WiFi] Sub %d ACK: cmd=%s status=%s\n",
-                 sub_id, doc["cmd"] | "?", status ? status : "?");
+// ── WiFi 回调 ────────────────────────────────────────────────────────
+static void on_wifi_cmd(uint8_t sub_id, const char *json) {
+  DEBUG_PRINTF("[JSON←Sub-%d] %s\n", sub_id, json);
+
+  // 立体拍照流程: 检测 sstv_done
+  if (strstr(json, "\"type\":\"sstv_done\"") && stereo_state != STEREO_IDLE) {
+    if (stereo_state == STEREO_RIGHT_WAIT) {
+      // 右星 SSTV 结束 → 触发左星
+      DEBUG_PRINTLN(F("[STEREO] Right SSTV done → starting Left"));
+      wifi_send_cmd(SUBSTAR_LEFT,
+        "{\"cmd\":\"capture\",\"res\":\"QVGA\",\"qual\":8,\"sstv\":true}");
+      stereo_state = STEREO_LEFT_WAIT;
+    }
+    else if (stereo_state == STEREO_LEFT_WAIT) {
+      // 左星 SSTV 结束 → 流程完成
+      DEBUG_PRINTLN(F("[STEREO] Left SSTV done → stereo capture complete"));
+      stereo_state = STEREO_IDLE;
+      // TODO: 发 MSG_IMG_META 到地面站 (图像元数据)
+    }
   }
 }
 
 static void on_wifi_audio(uint8_t sub_id, const uint8_t *data, size_t len) {
   if (audio_get_state() != AUDIO_PLAYING) {
-    // Buffer audio data. When enough is buffered, start TX sequence.
-    size_t written = audio_push_samples(data, len);
-
+    audio_push_samples(data, len);
     if (audio_buffer_ready() && audio_get_state() == AUDIO_IDLE) {
-      DEBUG_PRINTF("[AUDIO] Buffer ready from sub %d — starting SSTV TX\n", sub_id);
-
-      // Start UHF TX
+      DEBUG_PRINTF("[AUDIO] Buffer ready from Sub-%d → SSTV TX\n", sub_id);
       uhf_tx_on();
-      delay(100);  // SA818S TX settle time (per datasheet: <50ms)
-
-      // Start audio playback
+      delay(100);
       audio_playback_start();
     }
   } else {
-    // Still playing — push more data
     audio_push_samples(data, len);
   }
-
-  // Check if playback is done (no data in buffer + ISR has finished)
-  // This is handled in loop() with audio state monitoring
 }
 
-// ── Setup ──────────────────────────────────────────────────────────────
+// ── Setup ─────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(SERIAL_DEBUG_BAUD);
   delay(300);
 
   Serial.println(F("\n╔══════════════════════════════════════════╗"));
   Serial.println(F("║   1U CubeSat Main Star — ESP32S3 Host  ║"));
-  Serial.println(F("║   Tethered Satellite System v0.1       ║"));
+  Serial.printf ("║   FW: %-32s ║\n", FIRMWARE_VERSION);
   Serial.println(F("╚══════════════════════════════════════════╝"));
 
-  Serial.printf("[SYS] Chip: %s, PSRAM: %u MB, Flash: %u MB\n",
-                ESP.getChipModel(), ESP.getPsramSize() / (1024 * 1024),
+  Serial.printf("[SYS] %s  PSRAM: %u MB  Flash: %u MB\n",
+                ESP.getChipModel(),
+                ESP.getPsramSize() / (1024 * 1024),
                 ESP.getFlashChipSize() / (1024 * 1024));
 
-  // 1. Sensor UART
-  Serial2.begin(SENSOR_BAUD, SERIAL_8N1, SENSOR_RX_PIN, SENSOR_TX_PIN);
-  Serial.println(F("[SYS] UART0: sensor RX ready (115200)"));
+  // 1. I2C — IMU + INA219
+  Serial.print(F("[SYS] I2C... "));
+  imu_init(I2C_SDA_PIN, I2C_SCL_PIN);
+  char ver[16];
+  if (imu_read_version(ver, sizeof(ver))) {
+    Serial.printf("IMU v%s, ", ver);
+  } else {
+    Serial.print(F("IMU not found, "));
+  }
+  ina_ok = ina.begin(&Wire);
+  if (ina_ok) {
+    ina.setBusVoltageRange(INA219_CONFIG_BVOLTAGERANGE_16V);
+    ina.setGain(INA219_CONFIG_GAIN_8_320MV);
+    Serial.println(F("INA219 OK"));
+  } else {
+    Serial.println(F("INA219 not found"));
+  }
 
   // 2. LoRa
-  if (lora_init()) {
-    Serial.println(F("[SYS] LoRa: DX-LR03 ready"));
-  } else {
-    Serial.println(F("[SYS] LoRa: INIT FAILED"));
-  }
+  if (lora_init()) Serial.println(F("[SYS] LoRa: OK"));
+  else             Serial.println(F("[SYS] LoRa: FAIL"));
 
   // 3. UHF
-  if (uhf_init()) {
-    Serial.println(F("[SYS] UHF: SA818S ready"));
-  } else {
-    Serial.println(F("[SYS] UHF: INIT FAILED"));
-  }
+  if (uhf_init())  Serial.println(F("[SYS] UHF: OK"));
+  else             Serial.println(F("[SYS] UHF: FAIL"));
 
   // 4. WiFi AP
-  if (wifi_init()) {
-    Serial.println(F("[SYS] WiFi: AP ready"));
-  } else {
-    Serial.println(F("[SYS] WiFi: INIT FAILED"));
-  }
+  if (wifi_init()) Serial.println(F("[SYS] WiFi: OK"));
+  else             Serial.println(F("[SYS] WiFi: FAIL"));
 
-  // 5. Audio output
-  if (audio_init()) {
-    Serial.println(F("[SYS] Audio: LEDC PWM ready"));
-  } else {
-    Serial.println(F("[SYS] Audio: INIT FAILED"));
-  }
+  // 5. Audio
+  if (audio_init()) Serial.println(F("[SYS] Audio: OK"));
+  else              Serial.println(F("[SYS] Audio: FAIL"));
 
-  // 6. Servo (slide rail)
-  if (servo_init()) {
-    Serial.println(F("[SYS] Servo: ready"));
-  } else {
-    Serial.println(F("[SYS] Servo: INIT FAILED"));
-  }
+  // 6. Servo
+  if (servo_init()) Serial.println(F("[SYS] Servo: OK"));
+  else              Serial.println(F("[SYS] Servo: FAIL"));
 
   // 7. Power management
   power_init();
-  Serial.println(F("[SYS] Power: monitor ready"));
+  Serial.println(F("[SYS] Power: OK"));
 
-  // 8. Register callbacks
+  // 8. Callbacks
   wifi_on_cmd(on_wifi_cmd);
   wifi_on_audio(on_wifi_audio);
 
-  // 9. LED heartbeat
+  // 9. LED
   pinMode(LED_BUILTIN, OUTPUT);
 
   Serial.println(F("[SYS] All subsystems initialized."));
-  Serial.println(F("[SYS] Waiting for sensor data & commands..."));
   Serial.println(F("----------------------------------------"));
 }
 
-// ── Loop ───────────────────────────────────────────────────────────────
+// ── Loop ──────────────────────────────────────────────────────────────
 void loop() {
   unsigned long now = millis();
 
-  // ── 1. Read sensor data from ESP32-CAM (UART0) ──
-  while (Serial2.available()) {
-    uint8_t b = Serial2.read();
-    parse_sensor_byte(b);
+  // ── 1. 读传感器 (10Hz = 100ms) ──
+  static uint32_t last_sensor_read = 0;
+  if (now - last_sensor_read >= 100) {
+    last_sensor_read = now;
+    read_sensors();
   }
 
-  // ── 2. Read LoRa commands from ground station ──
+  // ── 2. 读 LoRa 命令 ──
   if (lora_available()) {
-    uint8_t raw_frame[PROTO_MAX_FRAME];
-    size_t raw_len = lora_read(raw_frame, sizeof(raw_frame));
-    if (raw_len > 0) {
-      // Try to parse a protocol frame
-      uint8_t msg_type, seq;
-      size_t payload_len = proto_parse_frame(raw_frame, raw_len,
-                                              &msg_type, &seq,
-                                              cmd_buf, sizeof(cmd_buf));
-      if (payload_len > 0) {
-        handle_loRa_command(msg_type, cmd_buf, payload_len);
-      }
+    uint8_t raw[PROTO_MAX_FRAME];
+    size_t len = lora_read(raw, sizeof(raw));
+    if (len > 0) {
+      uint8_t type, seq;
+      size_t plen = proto_parse_frame(raw, len, &type, &seq,
+                                       cmd_buf, sizeof(cmd_buf));
+      if (plen > 0) handle_lora_cmd(type, cmd_buf, plen);
     }
   }
 
-  // ── 3. WiFi housekeeping (accept clients, process data, heartbeats) ──
+  // ── 3. WiFi 管理 ──
   wifi_update();
 
-  // ── 4. Audio playback monitoring ──
+  // ── 4. 音频播放监控 ──
   static bool was_playing = false;
   if (audio_get_state() == AUDIO_PLAYING) {
     was_playing = true;
-  } else if (was_playing && audio_get_state() == AUDIO_IDLE) {
-    // Playback just finished → stop UHF TX
+  } else if (was_playing) {
     was_playing = false;
     audio_playback_stop();
     uhf_tx_off();
     DEBUG_PRINTLN(F("[AUDIO] SSTV TX complete"));
   }
 
-  // ── 5. Telemetry scheduling ──
-  uint32_t telem_interval = TELEM_FAST_MS;
+  // ── 5. 遥测调度 ──
+  uint32_t interval = TELEM_FAST_MS;
   uint8_t pwr = power_get_state();
-  if (pwr >= PWR_EMERGENCY) {
-    telem_interval = TELEM_FAST_MS * 12; // 120s
-  } else if (pwr >= PWR_WARNING) {
-    telem_interval = TELEM_FAST_MS * 3;  // 30s
-  }
+  if (pwr >= PWR_EMERGENCY)       interval = TELEM_FAST_MS * 12;
+  else if (pwr >= PWR_WARNING)    interval = TELEM_FAST_MS * 3;
 
-  if (now - last_telem_ms >= telem_interval) {
+  if (now - last_telem_ms >= interval) {
     last_telem_ms = now;
     send_telem_fast();
   }
 
-  // ── 6. LED heartbeat ──
-  static uint32_t last_led_ms = 0;
+  // ── 6. LED 心跳 ──
+  static uint32_t last_led = 0;
   static bool led_state = false;
-  uint8_t led_pwr = power_get_state();
-  uint32_t led_interval = (led_pwr >= PWR_EMERGENCY) ? 2000 :
-                          (led_pwr >= PWR_WARNING)  ? 1000 : 500;
-
-  if (now - last_led_ms >= led_interval) {
-    last_led_ms = now;
-    led_state = !led_state;
+  uint32_t led_iv = (pwr >= PWR_EMERGENCY) ? 2000 :
+                    (pwr >= PWR_WARNING)   ? 1000 : 500;
+  if (now - last_led >= led_iv) {
+    last_led = now; led_state = !led_state;
     digitalWrite(LED_BUILTIN, led_state);
   }
 
-  // ── 7. Watchdog: if no sensor data for 30 seconds, flag it ──
-  if (now - last_sensor_ms > 30000 && last_sensor_ms > 0) {
-    telem.flags |= STAT_LOW_BATT;  // Repurpose as "sensor offline" flag
+  // ── 7. 立体拍照超时保护 ──
+  if (stereo_state != STEREO_IDLE && (now - stereo_start_ms) > STEREO_TIMEOUT_MS) {
+    DEBUG_PRINTLN(F("[STEREO] Timeout — resetting"));
+    stereo_state = STEREO_IDLE;
   }
 
-  delay(2);  // Light yield — most work is ISR-driven
+  // ── 8. 传感器看门狗 ──
+  if (last_sensor_ms > 0 && now - last_sensor_ms > 30000) {
+    telem.flags |= STAT_LOW_BATT;  // 复用标志: 传感器离线
+  }
+
+  delay(5);
 }

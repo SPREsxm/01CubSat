@@ -27,6 +27,8 @@ struct SubStarInfo {
   uint32_t last_heartbeat;  // millis() of last heartbeat
   WiFiClient cmd_client;    // TCP port 8000 (commands)
   WiFiClient aud_client;    // TCP port 8001 (audio data)
+  char     json_buf[512];   // per-sub JSON line buffer
+  size_t   json_pos;        // write position
 };
 
 // ── Callback Types ─────────────────────────────────────────────────────
