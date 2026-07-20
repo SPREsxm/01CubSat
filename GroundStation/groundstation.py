@@ -42,6 +42,8 @@ from protocol import (
     MSG_TELEM_FAST, MSG_TELEM_SLOW, MSG_STATUS_CHANGE, MSG_ACK, MSG_IMG_META,
     CMD_DEPLOY, CMD_RETRACT, CMD_CAPTURE, CMD_POWER_MODE, CMD_PING, CMD_RESET,
     CAP_FLAG_LEFT, CAP_FLAG_RIGHT, CAP_FLAG_SSTV_TX, CAP_FLAG_HIGHRES,
+    STAT_LOW_BATT, STAT_CAM_ACTIVE, STAT_SERVO_MOVING, STAT_SSTV_TX,
+    STAT_WIFI_UP, STAT_EMERGENCY,
     LoRaInterface
 )
 
@@ -55,24 +57,26 @@ from stereo_ranging import StereoWindow
 # Color Scheme — Industrial Dark Theme
 # ═════════════════════════════════════════════════════════════════════════
 CLR = {
-    'bg':          '#1a1a2e',   # 主背景
-    'panel':       '#16213e',   # 面板背景
-    'border':      '#2a2a4a',   # 边框
-    'text':        '#e0e0e0',   # 正文
-    'text_dim':    '#808080',   # 暗文字
-    'accent':      '#00e676',   # 强调色 (亮绿)
-    'accent_dim':  '#00c853',   # 暗绿
-    'normal':      '#00c853',   # 正常状态
-    'warning':     '#ffab00',   # 警告状态
-    'alarm':       '#ff1744',   # 告警状态
+    'bg':          '#101316',   # 主背景
+    'panel':       '#181d22',   # 面板背景
+    'panel_alt':   '#20262d',   # 次级面板
+    'border':      '#333b44',   # 边框
+    'text':        '#e6edf3',   # 正文
+    'text_dim':    '#8a949e',   # 暗文字
+    'accent':      '#42f5b3',   # 强调绿
+    'accent_dim':  '#18a979',   # 暗绿
+    'normal':      '#30d158',   # 正常状态
+    'warning':     '#ffb020',   # 警告状态
+    'alarm':       '#ff4d5e',   # 告警状态
     'value':       '#ffffff',   # 数值高亮
-    'heading':     '#4fc3f7',   # 标题蓝
-    'grid':        '#1a237e',   # 网格/分隔线
-    'btn_bg':      '#252540',   # 按钮背景
-    'btn_fg':      '#e0e0e0',   # 按钮文字
-    'btn_active':  '#00c853',   # 按钮激活
-    'log_bg':      '#0d1117',   # 日志背景
-    'status_bg':   '#0d1b2a',   # 状态栏背景
+    'heading':     '#79b8ff',   # 标题蓝
+    'violet':      '#c792ea',   # 辅助色
+    'grid':        '#2f3740',   # 网格/分隔线
+    'btn_bg':      '#242b33',   # 按钮背景
+    'btn_fg':      '#e6edf3',   # 按钮文字
+    'btn_active':  '#42f5b3',   # 按钮激活
+    'log_bg':      '#0b0f14',   # 日志背景
+    'status_bg':   '#151a20',   # 状态栏背景
 }
 
 
@@ -140,6 +144,7 @@ class TelemetryStore:
                 'crc_errors':   self.crc_errors,
                 'power_state':  self.power_state,
                 'connected':    self.connected,
+                'log_lines':    list(self.log_lines),
             }
 
 
@@ -199,7 +204,7 @@ class SerialThread(threading.Thread):
             time.sleep(0.01)  # ~100Hz poll
 
     def _handle_frame(self, msg_type: int, seq: int, payload: bytes):
-        if msg_type == MSG_TELEM_FAST and len(payload) >= 24:
+        if msg_type == MSG_TELEM_FAST and len(payload) >= 25:
             telem = TelemetryFast.unpack(payload)
             self.store.update_telem(telem)
             self.store.add_log(
@@ -273,6 +278,94 @@ class GaugeFrame(tk.Frame):
     def set(self, value: float):
         fmt = f"{{:.{self.decimals}f}}"
         self.value_var.set(fmt.format(value))
+
+
+class Panel(tk.Frame):
+    """Framed section used by the ground station console."""
+    def __init__(self, parent, title: str, subtitle: str = ""):
+        super().__init__(parent, bg=CLR['panel'], relief=tk.FLAT,
+                         highlightbackground=CLR['border'], highlightthickness=1)
+
+        header = tk.Frame(self, bg=CLR['panel'])
+        header.pack(fill=tk.X, padx=10, pady=(8, 2))
+
+        tk.Label(header, text=title, font=('Consolas', 10, 'bold'),
+                 fg=CLR['heading'], bg=CLR['panel']).pack(side=tk.LEFT)
+        if subtitle:
+            tk.Label(header, text=subtitle, font=('Consolas', 8),
+                     fg=CLR['text_dim'], bg=CLR['panel']).pack(side=tk.RIGHT)
+
+
+class MetricTrend(tk.Frame):
+    """Metric tile with a compact live trend line."""
+    def __init__(self, parent, label: str, unit: str = "", decimals: int = 1,
+                 color: str = CLR['accent'], width: int = 160, height: int = 76,
+                 history_len: int = 48):
+        super().__init__(parent, width=width, height=height, bg=CLR['panel_alt'],
+                         highlightbackground=CLR['border'], highlightthickness=1)
+        self.decimals = decimals
+        self.unit = unit
+        self.color = color
+        self.history_len = history_len
+        self.history = []
+        self.pack_propagate(False)
+
+        top = tk.Frame(self, bg=CLR['panel_alt'])
+        top.pack(fill=tk.X, padx=8, pady=(6, 0))
+        tk.Label(top, text=label, font=('Consolas', 8),
+                 fg=CLR['text_dim'], bg=CLR['panel_alt']).pack(side=tk.LEFT)
+        self.value_var = tk.StringVar(value='--')
+        tk.Label(top, textvariable=self.value_var, font=('Consolas', 11, 'bold'),
+                 fg=CLR['value'], bg=CLR['panel_alt']).pack(side=tk.RIGHT)
+
+        self.canvas = tk.Canvas(self, height=30, bg=CLR['panel_alt'],
+                                highlightthickness=0)
+        self.canvas.pack(fill=tk.BOTH, expand=True, padx=8, pady=(2, 6))
+
+    def set(self, value: float):
+        fmt = f"{{:.{self.decimals}f}}"
+        self.value_var.set(f"{fmt.format(value)}{self.unit}")
+        self.history.append(float(value))
+        if len(self.history) > self.history_len:
+            self.history = self.history[-self.history_len:]
+        self._draw()
+
+    def _draw(self):
+        self.canvas.delete('all')
+        w = max(self.canvas.winfo_width(), 120)
+        h = max(self.canvas.winfo_height(), 30)
+        self.canvas.create_line(0, h - 1, w, h - 1, fill=CLR['grid'])
+        if len(self.history) < 2:
+            return
+
+        lo = min(self.history)
+        hi = max(self.history)
+        span = hi - lo if hi != lo else 1.0
+        step = w / max(len(self.history) - 1, 1)
+        pts = []
+        for i, value in enumerate(self.history):
+            x = i * step
+            y = h - 3 - ((value - lo) / span) * (h - 8)
+            pts.extend([x, y])
+        self.canvas.create_line(*pts, fill=self.color, width=2, smooth=True)
+
+
+class FlagIndicator(tk.Frame):
+    """Compact telemetry flag indicator."""
+    def __init__(self, parent, label: str):
+        super().__init__(parent, bg=CLR['panel'])
+        self.canvas = tk.Canvas(self, width=14, height=14,
+                                bg=CLR['panel'], highlightthickness=0)
+        self.dot = self.canvas.create_oval(3, 3, 11, 11,
+                                           fill=CLR['text_dim'], outline='')
+        self.canvas.pack(side=tk.LEFT, padx=(0, 5))
+        self.label = tk.Label(self, text=label, font=('Consolas', 9),
+                              fg=CLR['text_dim'], bg=CLR['panel'])
+        self.label.pack(side=tk.LEFT)
+
+    def set(self, active: bool, color: str = CLR['normal']):
+        self.canvas.itemconfig(self.dot, fill=color if active else CLR['grid'])
+        self.label.configure(fg=CLR['text'] if active else CLR['text_dim'])
 
 
 class StatusIndicator(tk.Frame):
@@ -425,11 +518,12 @@ class GroundStation:
         self.root = tk.Tk()
         self.root.title("1U CubeSat 地面站 — 绳系卫星 v0.2")
         self.root.configure(bg=CLR['bg'])
-        self.root.geometry("1280x820")
-        self.root.minsize(960, 640)
+        self.root.geometry("1360x900")
+        self.root.minsize(1120, 760)
 
         # 全局默认字体 (Consolas 在 Windows 上清晰, 10pt 可读性好)
         self.root.option_add('*Font', ('Consolas', 10))
+        self._style_ttk()
 
         # Data store
         self.store = TelemetryStore()
@@ -441,6 +535,7 @@ class GroundStation:
         # CSV log file
         self.csv_file = None
         self.csv_writer = None
+        self._last_store_log_count = 0
 
         # Stereo capture state
         self.stereo_capturing = False
@@ -461,227 +556,258 @@ class GroundStation:
 
     # ── UI Construction ──────────────────────────────────────────────
 
+    def _style_ttk(self):
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use('clam')
+        except tk.TclError:
+            pass
+        style.configure('TCombobox',
+                        fieldbackground=CLR['btn_bg'],
+                        background=CLR['btn_bg'],
+                        foreground=CLR['value'],
+                        arrowcolor=CLR['accent'],
+                        bordercolor=CLR['border'],
+                        lightcolor=CLR['border'],
+                        darkcolor=CLR['border'])
+        style.map('TCombobox',
+                  fieldbackground=[('readonly', CLR['btn_bg'])],
+                  foreground=[('readonly', CLR['value'])])
+
     def _build_ui(self):
-        # ── Title Bar ────────────────────────────────────────────────
-        title_frame = tk.Frame(self.root, bg=CLR['status_bg'], height=28)
+        # ── Mission Bar ──────────────────────────────────────────────
+        title_frame = tk.Frame(self.root, bg=CLR['status_bg'], height=42)
         title_frame.pack(fill=tk.X)
         title_frame.pack_propagate(False)
 
-        tk.Label(title_frame, text=" 1U CubeSat    绳系卫星地面站    v0.1",
-                 font=('Consolas', 10, 'bold'), fg=CLR['heading'],
-                 bg=CLR['status_bg']).pack(side=tk.LEFT, padx=4)
+        tk.Label(title_frame, text="1U CubeSat Ground Station",
+                 font=('Consolas', 14, 'bold'), fg=CLR['value'],
+                 bg=CLR['status_bg']).pack(side=tk.LEFT, padx=(14, 8))
+        tk.Label(title_frame, text="绳系卫星遥测 / SSTV / 双目测距控制台",
+                 font=('Consolas', 9), fg=CLR['text_dim'],
+                 bg=CLR['status_bg']).pack(side=tk.LEFT)
 
-        self.conn_label = tk.Label(title_frame,
-                                    text="● 未连接",
-                                    font=('Consolas', 9), fg=CLR['text_dim'],
-                                    bg=CLR['status_bg'])
-        self.conn_label.pack(side=tk.RIGHT, padx=8)
+        self.clock_var = tk.StringVar(value=datetime.now().strftime("%H:%M:%S"))
+        tk.Label(title_frame, textvariable=self.clock_var,
+                 font=('Consolas', 10), fg=CLR['text_dim'],
+                 bg=CLR['status_bg']).pack(side=tk.RIGHT, padx=(10, 14))
+        self.conn_label = tk.Label(title_frame, text="● 未连接",
+                                   font=('Consolas', 10, 'bold'),
+                                   fg=CLR['text_dim'], bg=CLR['status_bg'])
+        self.conn_label.pack(side=tk.RIGHT, padx=12)
 
-        # ── Top Panel Row ────────────────────────────────────────────
-        top = tk.Frame(self.root, bg=CLR['bg'])
-        top.pack(fill=tk.X, padx=4, pady=(2, 0))
+        # ── Command Deck ─────────────────────────────────────────────
+        cmd = tk.Frame(self.root, bg=CLR['panel'],
+                       highlightbackground=CLR['border'], highlightthickness=1)
+        cmd.pack(fill=tk.X, padx=8, pady=(8, 6))
 
-        # -- Column: Main Star Power --
-        col_main = tk.Frame(top, bg=CLR['panel'],
-                             highlightbackground=CLR['border'], highlightthickness=1)
-        col_main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
-        tk.Label(col_main, text="主星电源", font=('Consolas', 10, 'bold'),
-                 fg=CLR['accent'], bg=CLR['panel']).pack(padx=8, pady=(4, 0), anchor='w')
+        row_a = tk.Frame(cmd, bg=CLR['panel'])
+        row_a.pack(fill=tk.X, padx=10, pady=(8, 4))
+        row_b = tk.Frame(cmd, bg=CLR['panel'])
+        row_b.pack(fill=tk.X, padx=10, pady=(0, 8))
 
-        self.g_main_v = GaugeFrame(col_main, "总线电压", "V", fg=CLR['value'])
-        self.g_main_v.pack(side=tk.LEFT, padx=4, pady=4)
-        self.g_main_i = GaugeFrame(col_main, "电流", "mA", fg=CLR['accent'])
-        self.g_main_i.pack(side=tk.LEFT, padx=4, pady=4)
-        self.g_main_p = GaugeFrame(col_main, "功率", "mW", fg=CLR['heading'])
-        self.g_main_p.pack(side=tk.LEFT, padx=4, pady=4)
-
-        # -- Column: Sub-Star Status --
-        col_sub = tk.Frame(top, bg=CLR['panel'],
-                            highlightbackground=CLR['border'], highlightthickness=1)
-        col_sub.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
-        tk.Label(col_sub, text="伴星状态", font=('Consolas', 10, 'bold'),
-                 fg=CLR['heading'], bg=CLR['panel']).pack(padx=8, pady=(4, 0), anchor='w')
-
-        # Left sub-star
-        sub_l_frame = tk.Frame(col_sub, bg=CLR['panel'])
-        sub_l_frame.pack(fill=tk.X, padx=4, pady=2)
-        self.ind_l = StatusIndicator(sub_l_frame, "伴星 L (左)")
-        self.g_sub_l = GaugeFrame(sub_l_frame, "电压", "V", width=8, fg=CLR['accent'])
-        self.g_sub_l.pack(side=tk.LEFT, padx=4, pady=4)
-        self.g_sub_l_rssi = GaugeFrame(sub_l_frame, "RSSI", "dB", width=8, fg=CLR['text_dim'], decimals=0)
-        self.g_sub_l_rssi.pack(side=tk.LEFT, padx=4, pady=4)
-
-        # Right sub-star
-        sub_r_frame = tk.Frame(col_sub, bg=CLR['panel'])
-        sub_r_frame.pack(fill=tk.X, padx=4, pady=2)
-        self.ind_r = StatusIndicator(sub_r_frame, "伴星 R (右)")
-        self.g_sub_r = GaugeFrame(sub_r_frame, "电压", "V", width=8, fg=CLR['accent'])
-        self.g_sub_r.pack(side=tk.LEFT, padx=4, pady=4)
-        self.g_sub_r_rssi = GaugeFrame(sub_r_frame, "RSSI", "dB", width=8, fg=CLR['text_dim'], decimals=0)
-        self.g_sub_r_rssi.pack(side=tk.LEFT, padx=4, pady=4)
-
-        # ── Middle Panel Row ────────────────────────────────────────
-        mid = tk.Frame(self.root, bg=CLR['bg'])
-        mid.pack(fill=tk.X, padx=4, pady=2)
-
-        # -- Column: 3D Attitude View --
-        col_att = tk.Frame(mid, bg=CLR['panel'],
-                           highlightbackground=CLR['border'], highlightthickness=1)
-        col_att.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
-        att_header = tk.Frame(col_att, bg=CLR['panel'])
-        att_header.pack(fill=tk.X, padx=8, pady=(4, 0))
-        tk.Label(att_header, text="姿态 3D", font=('Consolas', 10, 'bold'),
-                 fg=CLR['accent'], bg=CLR['panel']).pack(side=tk.LEFT)
-        CommandButton(att_header, "复位", lambda: self.view_3d.reset_attitude(), 5).pack(side=tk.RIGHT)
-
-        self.view_3d = CubeSatView3D(col_att, width=380, height=280)
-        self.view_3d.pack(padx=6, pady=4, fill=tk.BOTH, expand=True)
-
-        # -- Column: Environment --
-        col_env = tk.Frame(mid, bg=CLR['panel'],
-                           highlightbackground=CLR['border'], highlightthickness=1)
-        col_env.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
-        tk.Label(col_env, text="环境/舵机", font=('Consolas', 10, 'bold'),
-                 fg=CLR['heading'], bg=CLR['panel']).pack(padx=8, pady=(4, 0), anchor='w')
-
-        env_frame = tk.Frame(col_env, bg=CLR['panel'])
-        env_frame.pack(fill=tk.X)
-        self.g_press = GaugeFrame(env_frame, "气压", "hPa", width=9, fg=CLR['accent'], decimals=1)
-        self.g_press.pack(side=tk.LEFT, padx=3, pady=3)
-        self.g_temp = GaugeFrame(env_frame, "温度", "°C", width=9, fg=CLR['value'], decimals=1)
-        self.g_temp.pack(side=tk.LEFT, padx=3, pady=3)
-        self.g_head = GaugeFrame(env_frame, "航向", "°", width=9, fg=CLR['heading'], decimals=1)
-        self.g_head.pack(side=tk.LEFT, padx=3, pady=3)
-
-        servo_frame = tk.Frame(col_env, bg=CLR['panel'])
-        servo_frame.pack(fill=tk.X)
-        self.g_servo = GaugeFrame(servo_frame, "舵机位置", "mm", width=9, fg=CLR['warning'], decimals=0)
-        self.g_servo.pack(side=tk.LEFT, padx=3, pady=3)
-        self.power_label = tk.Label(servo_frame, text="状态: NORMAL",
-                                     font=('Consolas', 9, 'bold'),
-                                     fg=CLR['normal'], bg=CLR['panel'])
-        self.power_label.pack(side=tk.LEFT, padx=8)
-
-        # ── SSTV Preview Panel ──────────────────────────────────────
-        sstv_prev = tk.Frame(self.root, bg=CLR['bg'])
-        sstv_prev.pack(fill=tk.X, padx=4, pady=2)
-
-        # 左图预览
-        col_prevL = tk.Frame(sstv_prev, bg=CLR['panel'],
-                              highlightbackground=CLR['border'], highlightthickness=1)
-        col_prevL.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
-        tk.Label(col_prevL, text="SSTV 左图 (R)", font=('Consolas', 9, 'bold'),
-                 fg=CLR['heading'], bg=CLR['panel']).pack(padx=6, pady=(4, 0), anchor='w')
-        self.cv_sstv_l = tk.Canvas(col_prevL, width=320, height=240,
-                                    bg=CLR['log_bg'], highlightthickness=1,
-                                    highlightbackground=CLR['border'])
-        self.cv_sstv_l.pack(padx=6, pady=4)
-        self.cv_sstv_l.create_text(160, 120, text="等待 SSTV 信号...",
-                                    fill=CLR['text_dim'], font=('Consolas', 10))
-
-        # 右图预览
-        col_prevR = tk.Frame(sstv_prev, bg=CLR['panel'],
-                              highlightbackground=CLR['border'], highlightthickness=1)
-        col_prevR.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
-        tk.Label(col_prevR, text="SSTV 右图 (L)", font=('Consolas', 9, 'bold'),
-                 fg=CLR['accent'], bg=CLR['panel']).pack(padx=6, pady=(4, 0), anchor='w')
-        self.cv_sstv_r = tk.Canvas(col_prevR, width=320, height=240,
-                                    bg=CLR['log_bg'], highlightthickness=1,
-                                    highlightbackground=CLR['border'])
-        self.cv_sstv_r.pack(padx=6, pady=4)
-        self.cv_sstv_r.create_text(160, 120, text="等待 SSTV 信号...",
-                                    fill=CLR['text_dim'], font=('Consolas', 10))
-
-        self._sstv_tk_l = None   # PhotoImage 引用 (防止 GC)
-        self._sstv_tk_r = None
-
-        # ── Command Panel ────────────────────────────────────────────
-        cmd_frame = tk.Frame(self.root, bg=CLR['panel'],
-                             highlightbackground=CLR['border'], highlightthickness=1)
-        cmd_frame.pack(fill=tk.X, padx=6, pady=4)
-
-        tk.Label(cmd_frame, text="命令", font=('Consolas', 10, 'bold'),
-                 fg=CLR['heading'], bg=CLR['panel']).pack(side=tk.LEFT, padx=8)
-
-        # Connection — 自动检测串口
-        tk.Label(cmd_frame, text="串口:", font=('Consolas', 9),
-                 fg=CLR['text_dim'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(8, 2))
+        tk.Label(row_a, text="LINK", font=('Consolas', 9, 'bold'),
+                 fg=CLR['heading'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Label(row_a, text="串口", font=('Consolas', 9),
+                 fg=CLR['text_dim'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(0, 4))
         self.cmd_port_var = tk.StringVar(value='')
-        self.cbo_port = ttk.Combobox(cmd_frame, textvariable=self.cmd_port_var,
-                                      width=12, font=('Consolas', 9))
+        self.cbo_port = ttk.Combobox(row_a, textvariable=self.cmd_port_var,
+                                      width=14, font=('Consolas', 9))
         self.cbo_port.pack(side=tk.LEFT, padx=2)
-        self._refresh_ports()  # 首次填充
+        self._refresh_ports()
         self.cbo_port.bind('<Button-1>', lambda e: self._refresh_ports())
 
-        CommandButton(cmd_frame, "连接", self._cmd_connect, 6).pack(side=tk.LEFT, padx=2)
-        CommandButton(cmd_frame, "断开", self._cmd_disconnect, 6).pack(side=tk.LEFT, padx=2)
-        CommandButton(cmd_frame, "刷新", self._refresh_ports, 5).pack(side=tk.LEFT, padx=2)
+        CommandButton(row_a, "连接", self._cmd_connect, 6).pack(side=tk.LEFT, padx=3)
+        CommandButton(row_a, "断开", self._cmd_disconnect, 6).pack(side=tk.LEFT, padx=3)
+        CommandButton(row_a, "刷新", self._refresh_ports, 6).pack(side=tk.LEFT, padx=3)
 
-        tk.Frame(cmd_frame, width=2, bg=CLR['border']).pack(side=tk.LEFT, padx=6, fill=tk.Y)
+        tk.Label(row_a, text="MISSION", font=('Consolas', 9, 'bold'),
+                 fg=CLR['violet'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(20, 10))
+        CommandButton(row_a, "PING", self._cmd_ping, 6).pack(side=tk.LEFT, padx=3)
+        CommandButton(row_a, "RESET", self._cmd_reset, 7).pack(side=tk.LEFT, padx=3)
+        CommandButton(row_a, "存CSV", self._cmd_csv, 7).pack(side=tk.LEFT, padx=3)
 
-        # Deploy / Retract
+        tk.Label(row_b, text="TETHER", font=('Consolas', 9, 'bold'),
+                 fg=CLR['warning'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(0, 10))
         self.cmd_mm_var = tk.StringVar(value='150')
-        CommandButton(cmd_frame, "释放", self._cmd_deploy, 6).pack(side=tk.LEFT, padx=2)
-        tk.Entry(cmd_frame, textvariable=self.cmd_mm_var, width=5,
+        CommandButton(row_b, "释放", self._cmd_deploy, 7).pack(side=tk.LEFT, padx=3)
+        tk.Entry(row_b, textvariable=self.cmd_mm_var, width=7,
                  font=('Consolas', 9), bg=CLR['btn_bg'], fg=CLR['value'],
-                 relief=tk.FLAT).pack(side=tk.LEFT, padx=2)
-        tk.Label(cmd_frame, text="mm", font=('Consolas', 8),
-                 fg=CLR['text_dim'], bg=CLR['panel']).pack(side=tk.LEFT)
+                 insertbackground=CLR['value'], relief=tk.FLAT).pack(side=tk.LEFT, padx=3, ipady=3)
+        tk.Label(row_b, text="mm", font=('Consolas', 8),
+                 fg=CLR['text_dim'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(0, 10))
+        CommandButton(row_b, "回收", self._cmd_retract, 7).pack(side=tk.LEFT, padx=3)
 
-        CommandButton(cmd_frame, "回收", self._cmd_retract, 6).pack(side=tk.LEFT, padx=(8, 2))
-
-        tk.Frame(cmd_frame, width=2, bg=CLR['border']).pack(side=tk.LEFT, padx=6, fill=tk.Y)
-
-        # Capture
+        tk.Label(row_b, text="CAMERA", font=('Consolas', 9, 'bold'),
+                 fg=CLR['heading'], bg=CLR['panel']).pack(side=tk.LEFT, padx=(22, 10))
         self.cam_left_var = tk.BooleanVar(value=True)
         self.cam_right_var = tk.BooleanVar(value=True)
         self.cam_sstv_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(cmd_frame, text="L", variable=self.cam_left_var,
-                       font=('Consolas', 8), bg=CLR['panel'], fg=CLR['text'],
-                       selectcolor=CLR['btn_bg'], activebackground=CLR['panel'],
-                       activeforeground=CLR['accent']).pack(side=tk.LEFT, padx=2)
-        tk.Checkbutton(cmd_frame, text="R", variable=self.cam_right_var,
-                       font=('Consolas', 8), bg=CLR['panel'], fg=CLR['text'],
-                       selectcolor=CLR['btn_bg'], activebackground=CLR['panel'],
-                       activeforeground=CLR['accent']).pack(side=tk.LEFT, padx=2)
-        tk.Checkbutton(cmd_frame, text="SSTV", variable=self.cam_sstv_var,
-                       font=('Consolas', 8), bg=CLR['panel'], fg=CLR['accent'],
-                       selectcolor=CLR['btn_bg'], activebackground=CLR['panel'],
-                       activeforeground=CLR['accent']).pack(side=tk.LEFT, padx=2)
-        CommandButton(cmd_frame, "拍照", self._cmd_capture, 6).pack(side=tk.LEFT, padx=2)
-        CommandButton(cmd_frame, "立体拍照", self._cmd_stereo_capture, 8).pack(side=tk.LEFT, padx=2)
+        for text, var, fg in (
+            ("L", self.cam_left_var, CLR['text']),
+            ("R", self.cam_right_var, CLR['text']),
+            ("SSTV", self.cam_sstv_var, CLR['accent']),
+        ):
+            tk.Checkbutton(row_b, text=text, variable=var,
+                           font=('Consolas', 8), bg=CLR['panel'], fg=fg,
+                           selectcolor=CLR['btn_bg'], activebackground=CLR['panel'],
+                           activeforeground=CLR['accent']).pack(side=tk.LEFT, padx=2)
+        CommandButton(row_b, "拍照", self._cmd_capture, 7).pack(side=tk.LEFT, padx=3)
+        CommandButton(row_b, "立体拍照", self._cmd_stereo_capture, 10).pack(side=tk.LEFT, padx=3)
 
-        tk.Frame(cmd_frame, width=2, bg=CLR['border']).pack(side=tk.LEFT, padx=6, fill=tk.Y)
+        # ── Main Console ─────────────────────────────────────────────
+        main = tk.Frame(self.root, bg=CLR['bg'])
+        main.pack(fill=tk.BOTH, expand=True, padx=8)
+        main.grid_columnconfigure(0, weight=2, uniform='main')
+        main.grid_columnconfigure(1, weight=3, uniform='main')
+        main.grid_columnconfigure(2, weight=2, uniform='main')
+        main.grid_rowconfigure(0, weight=1)
 
-        CommandButton(cmd_frame, "PING", self._cmd_ping, 5).pack(side=tk.LEFT, padx=2)
-        CommandButton(cmd_frame, "RESET", self._cmd_reset, 6).pack(side=tk.LEFT, padx=2)
-        CommandButton(cmd_frame, "存CSV", self._cmd_csv, 6).pack(side=tk.LEFT, padx=(8, 2))
+        power = Panel(main, "主星电源", "BUS / LOAD")
+        power.grid(row=0, column=0, sticky='nsew', padx=(0, 4), pady=(0, 6))
+        power_metrics = tk.Frame(power, bg=CLR['panel'])
+        power_metrics.pack(fill=tk.X, padx=8, pady=(4, 8))
+        self.g_main_v = GaugeFrame(power_metrics, "总线电压", "V", width=9, fg=CLR['value'])
+        self.g_main_v.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.g_main_i = GaugeFrame(power_metrics, "电流", "mA", width=9, fg=CLR['accent'])
+        self.g_main_i.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.g_main_p = GaugeFrame(power_metrics, "功率", "mW", width=9, fg=CLR['heading'])
+        self.g_main_p.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
 
-        # ── Log Window ───────────────────────────────────────────────
-        log_frame = tk.Frame(self.root, bg=CLR['log_bg'],
-                             highlightbackground=CLR['border'], highlightthickness=1)
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=6, pady=(2, 0))
-        tk.Label(log_frame, text="事件日志", font=('Consolas', 9, 'bold'),
-                 fg=CLR['accent'], bg=CLR['log_bg']).pack(padx=6, pady=(2, 0), anchor='w')
-        self.log = LogWindow(log_frame)
-        self.log.pack(fill=tk.BOTH, expand=True, padx=4, pady=2)
+        trend_grid = tk.Frame(power, bg=CLR['panel'])
+        trend_grid.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        trend_grid.grid_columnconfigure(0, weight=1)
+        trend_grid.grid_columnconfigure(1, weight=1)
+        self.tr_bus_v = MetricTrend(trend_grid, "VOLT", "V", 2, CLR['accent'])
+        self.tr_bus_v.grid(row=0, column=0, sticky='ew', padx=3, pady=3)
+        self.tr_current = MetricTrend(trend_grid, "CURRENT", "mA", 0, CLR['heading'])
+        self.tr_current.grid(row=0, column=1, sticky='ew', padx=3, pady=3)
+        self.tr_temp = MetricTrend(trend_grid, "TEMP", "°C", 1, CLR['warning'])
+        self.tr_temp.grid(row=1, column=0, sticky='ew', padx=3, pady=3)
+        self.tr_servo = MetricTrend(trend_grid, "SERVO", "mm", 0, CLR['violet'])
+        self.tr_servo.grid(row=1, column=1, sticky='ew', padx=3, pady=3)
+
+        sub = Panel(power, "伴星链路", "L / R")
+        sub.pack(fill=tk.X, padx=8, pady=(0, 8))
+        sub_body = tk.Frame(sub, bg=CLR['panel'])
+        sub_body.pack(fill=tk.X, padx=8, pady=(4, 8))
+        left_sub = tk.Frame(sub_body, bg=CLR['panel'])
+        left_sub.pack(fill=tk.X, pady=2)
+        self.ind_l = StatusIndicator(left_sub, "伴星 L")
+        self.g_sub_l = GaugeFrame(left_sub, "电压", "V", width=7, fg=CLR['accent'])
+        self.g_sub_l.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.g_sub_l_rssi = GaugeFrame(left_sub, "RSSI", "dB", width=7, fg=CLR['text_dim'], decimals=0)
+        self.g_sub_l_rssi.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+
+        right_sub = tk.Frame(sub_body, bg=CLR['panel'])
+        right_sub.pack(fill=tk.X, pady=2)
+        self.ind_r = StatusIndicator(right_sub, "伴星 R")
+        self.g_sub_r = GaugeFrame(right_sub, "电压", "V", width=7, fg=CLR['accent'])
+        self.g_sub_r.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.g_sub_r_rssi = GaugeFrame(right_sub, "RSSI", "dB", width=7, fg=CLR['text_dim'], decimals=0)
+        self.g_sub_r_rssi.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+
+        attitude = Panel(main, "姿态解算", "ROLL / PITCH / YAW")
+        attitude.grid(row=0, column=1, sticky='nsew', padx=4, pady=(0, 6))
+        att_tools = tk.Frame(attitude, bg=CLR['panel'])
+        att_tools.pack(fill=tk.X, padx=10, pady=(2, 4))
+        tk.Label(att_tools, text="3D 线框姿态视图",
+                 font=('Consolas', 9), fg=CLR['text_dim'],
+                 bg=CLR['panel']).pack(side=tk.LEFT)
+        CommandButton(att_tools, "复位", lambda: self.view_3d.reset_attitude(), 6).pack(side=tk.RIGHT)
+        self.view_3d = CubeSatView3D(attitude, width=500, height=360)
+        self.view_3d.pack(padx=10, pady=(0, 10), fill=tk.BOTH, expand=True)
+
+        env = Panel(main, "环境与状态", "PAYLOAD HEALTH")
+        env.grid(row=0, column=2, sticky='nsew', padx=(4, 0), pady=(0, 6))
+        env_metrics = tk.Frame(env, bg=CLR['panel'])
+        env_metrics.pack(fill=tk.X, padx=8, pady=(4, 8))
+        self.g_press = GaugeFrame(env_metrics, "气压", "hPa", width=8, fg=CLR['accent'], decimals=1)
+        self.g_press.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.g_temp = GaugeFrame(env_metrics, "温度", "°C", width=8, fg=CLR['value'], decimals=1)
+        self.g_temp.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.g_head = GaugeFrame(env_metrics, "航向", "°", width=8, fg=CLR['heading'], decimals=1)
+        self.g_head.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+
+        servo_row = tk.Frame(env, bg=CLR['panel'])
+        servo_row.pack(fill=tk.X, padx=8, pady=(0, 8))
+        self.g_servo = GaugeFrame(servo_row, "舵机位置", "mm", width=8, fg=CLR['warning'], decimals=0)
+        self.g_servo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        self.power_label = tk.Label(servo_row, text="状态: NORMAL",
+                                    font=('Consolas', 10, 'bold'),
+                                    fg=CLR['normal'], bg=CLR['panel'])
+        self.power_label.pack(side=tk.LEFT, padx=8)
+
+        flags = Panel(env, "状态旗标", "FLAGS")
+        flags.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        flags_body = tk.Frame(flags, bg=CLR['panel'])
+        flags_body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 8))
+        self.flag_widgets = {
+            'low_batt': FlagIndicator(flags_body, "低电压"),
+            'cam': FlagIndicator(flags_body, "相机工作"),
+            'servo': FlagIndicator(flags_body, "舵机运动"),
+            'sstv': FlagIndicator(flags_body, "SSTV 发射"),
+            'wifi': FlagIndicator(flags_body, "WiFi 在线"),
+            'emergency': FlagIndicator(flags_body, "应急模式"),
+        }
+        for i, widget in enumerate(self.flag_widgets.values()):
+            widget.grid(row=i // 2, column=i % 2, sticky='w', padx=6, pady=5)
+
+        # ── Media and Event Log ──────────────────────────────────────
+        bottom = tk.Frame(self.root, bg=CLR['bg'])
+        bottom.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 6))
+        bottom.grid_columnconfigure(0, weight=3)
+        bottom.grid_columnconfigure(1, weight=2)
+        bottom.grid_rowconfigure(0, weight=1)
+
+        sstv = Panel(bottom, "SSTV 图像预览", "RIGHT / LEFT")
+        sstv.grid(row=0, column=0, sticky='nsew', padx=(0, 4))
+        previews = tk.Frame(sstv, bg=CLR['panel'])
+        previews.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 8))
+        previews.grid_columnconfigure(0, weight=1)
+        previews.grid_columnconfigure(1, weight=1)
+
+        prev_r = tk.Frame(previews, bg=CLR['panel'])
+        prev_r.grid(row=0, column=0, sticky='nsew', padx=4)
+        tk.Label(prev_r, text="R 右图", font=('Consolas', 9, 'bold'),
+                 fg=CLR['heading'], bg=CLR['panel']).pack(anchor='w')
+        self.cv_sstv_l = tk.Canvas(prev_r, width=320, height=240,
+                                   bg=CLR['log_bg'], highlightthickness=1,
+                                   highlightbackground=CLR['border'])
+        self.cv_sstv_l.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+
+        prev_l = tk.Frame(previews, bg=CLR['panel'])
+        prev_l.grid(row=0, column=1, sticky='nsew', padx=4)
+        tk.Label(prev_l, text="L 左图", font=('Consolas', 9, 'bold'),
+                 fg=CLR['accent'], bg=CLR['panel']).pack(anchor='w')
+        self.cv_sstv_r = tk.Canvas(prev_l, width=320, height=240,
+                                   bg=CLR['log_bg'], highlightthickness=1,
+                                   highlightbackground=CLR['border'])
+        self.cv_sstv_r.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        self._sstv_tk_l = None
+        self._sstv_tk_r = None
+        self._clear_sstv_preview()
+
+        log_panel = Panel(bottom, "事件日志", "SERIAL / COMMAND")
+        log_panel.grid(row=0, column=1, sticky='nsew', padx=(4, 0))
+        self.log = LogWindow(log_panel, max_lines=16)
+        self.log.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 8))
 
         # ── Status Bar ───────────────────────────────────────────────
-        status_frame = tk.Frame(self.root, bg=CLR['status_bg'], height=22)
+        status_frame = tk.Frame(self.root, bg=CLR['status_bg'], height=24)
         status_frame.pack(fill=tk.X, side=tk.BOTTOM)
         status_frame.pack_propagate(False)
 
         self.status_var = tk.StringVar(value="就绪")
         tk.Label(status_frame, textvariable=self.status_var,
                  font=('Consolas', 8), fg=CLR['text_dim'],
-                 bg=CLR['status_bg']).pack(side=tk.LEFT, padx=6)
+                 bg=CLR['status_bg']).pack(side=tk.LEFT, padx=8)
 
-        self.stats_var = tk.StringVar(value="收包:0  发:0  CRC错:0")
+        self.stats_var = tk.StringVar(value="收包:0  发包:0  CRC错:0")
         tk.Label(status_frame, textvariable=self.stats_var,
                  font=('Consolas', 8), fg=CLR['text_dim'],
-                 bg=CLR['status_bg']).pack(side=tk.RIGHT, padx=6)
+                 bg=CLR['status_bg']).pack(side=tk.RIGHT, padx=8)
 
-        # Show startup log
         self.log.append("=== 1U CubeSat 地面站启动 ===")
         self.log.append("就绪 — 请连接 COM 端口")
 
@@ -984,11 +1110,14 @@ class GroundStation:
     def _refresh_gui(self):
         snap = self.store.get_snapshot()
         t = snap['telem']
+        self.clock_var.set(datetime.now().strftime("%H:%M:%S"))
 
         # Main power
         self.g_main_v.set(t.bus_voltage)
         self.g_main_i.set(t.current)
         self.g_main_p.set(t.power)
+        self.tr_bus_v.set(t.bus_voltage)
+        self.tr_current.set(t.current)
 
         # 3D Attitude View — compute Euler angles from sensor data
         ax, ay, az = t.accel_x, t.accel_y, t.accel_z
@@ -1004,6 +1133,8 @@ class GroundStation:
         self.g_temp.set(t.temperature)
         self.g_head.set(t.heading)
         self.g_servo.set(t.servo_pos_mm)
+        self.tr_temp.set(t.temperature)
+        self.tr_servo.set(t.servo_pos_mm)
 
         # Sub-stars
         self.ind_l.set(snap['subl_online'], CLR['normal'] if snap['subl_online'] else CLR['text_dim'])
@@ -1019,20 +1150,32 @@ class GroundStation:
             'NORMAL': CLR['normal'], 'WARNING': CLR['warning'],
             'CRITICAL': CLR['alarm'], 'EMERGENCY': CLR['alarm']
         }
-        self.power_label.configure(
-            text=f"状态: {pstate}",
-            fg=state_colors.get(pstate, CLR['text_dim'])
-        )
-
         # Connection
         if snap['connected']:
             self.conn_label.configure(text="● 已连接", fg=CLR['normal'])
         else:
             self.conn_label.configure(text="● 未连接", fg=CLR['text_dim'])
 
+        # Telemetry flags
+        flag_states = {
+            'low_batt': (t.is_low_battery, CLR['warning']),
+            'cam': (bool(t.flags & STAT_CAM_ACTIVE), CLR['heading']),
+            'servo': (bool(t.flags & STAT_SERVO_MOVING), CLR['accent']),
+            'sstv': (t.is_sstv_active, CLR['violet']),
+            'wifi': (bool(t.flags & STAT_WIFI_UP), CLR['normal']),
+            'emergency': (t.is_emergency, CLR['alarm']),
+        }
+        for key, (active, color) in flag_states.items():
+            self.flag_widgets[key].set(active, color)
+
+        self.power_label.configure(
+            text=f"状态: {pstate}",
+            fg=state_colors.get(pstate, CLR['text_dim'])
+        )
+
         # Status bar
         self.stats_var.set(
-            f"收包:{snap['packets_rx']}  发:{snap['packets_tx']}  "
+            f"收包:{snap['packets_rx']}  发包:{snap['packets_tx']}  "
             f"CRC错:{snap['crc_errors']}  更新:{snap['last_update']}"
         )
 
@@ -1048,13 +1191,13 @@ class GroundStation:
                 t.servo_pos_mm, f"0x{t.flags:02x}", pstate
             ])
 
-        # Feed recent log lines to log widget (rate-limited)
-        if snap['last_update']:
-            recent = self.store.log_lines[-3:]  # Last 3 lines
-            for ts, msg in recent:
-                if not hasattr(self, '_last_log_ts') or ts != self._last_log_ts:
-                    pass  # Log already appended by serial thread
-            self.store.log_lines = self.store.log_lines[-50:]  # Trim
+        # Feed serial-thread log lines into the visible log window.
+        log_lines = snap.get('log_lines', [])
+        if len(log_lines) < self._last_store_log_count:
+            self._last_store_log_count = 0
+        for ts, msg in log_lines[self._last_store_log_count:]:
+            self.log.append(f"[{ts}] {msg}")
+        self._last_store_log_count = len(log_lines)
 
         self.root.after(self._refresh_interval, self._refresh_gui)
 

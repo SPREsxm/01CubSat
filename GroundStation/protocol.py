@@ -153,7 +153,7 @@ def parse_frame(frame: bytes) -> tuple[int, int, bytes] | None:
 
 @dataclass
 class TelemetryFast:
-    """TELEM_FAST (TYPE=0x10, 24 bytes)"""
+    """TELEM_FAST (TYPE=0x10, 25 bytes)"""
     flags: int = 0
     busV_mV: int = 0           # Bus voltage (mV)
     current_mA: int = 0        # Current (mA)
@@ -224,7 +224,9 @@ class TelemetryFast:
 
     @staticmethod
     def unpack(data: bytes) -> 'TelemetryFast':
-        """Parse 24-byte payload into TelemetryFast"""
+        """Parse 25-byte payload into TelemetryFast"""
+        if len(data) < 25:
+            raise ValueError(f"TELEM_FAST payload too short: {len(data)}")
         t = TelemetryFast()
         t.flags = data[0]
         t.busV_mV = (data[1] << 8) | data[2]
@@ -357,7 +359,7 @@ if __name__ == '__main__':
     assert crc16_ccitt(b'\x01\x02\x03') == 0xADAD
 
     # Test frame build/parse
-    payload = b'\x00' * 24  # Dummy TELEM_FAST
+    payload = b'\x00' * 25  # Dummy TELEM_FAST
     frame = build_frame(MSG_TELEM_FAST, 0x01, payload)
     result = parse_frame(frame)
     assert result is not None
