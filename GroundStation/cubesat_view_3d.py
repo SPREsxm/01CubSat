@@ -30,19 +30,19 @@ from typing import Tuple, List
 # Color Scheme — matching groundstation.py industrial dark theme
 # ═════════════════════════════════════════════════════════════════════════
 CLR = {
-    'bg':          '#1a1a2e',
-    'panel':       '#16213e',
-    'border':      '#2a2a4a',
-    'text':        '#e0e0e0',
-    'text_dim':    '#808080',
-    'accent':      '#00e676',   # 主体亮绿 — body edges
-    'accent_dim':  '#00c853',   # 暗绿 — solar panels
-    'normal':      '#00c853',
-    'warning':     '#ffab00',   # 琥珀 — tether points
-    'alarm':       '#ff1744',
+    'bg':          '#101316',
+    'panel':       '#181d22',
+    'border':      '#333b44',
+    'text':        '#e6edf3',
+    'text_dim':    '#8a949e',
+    'accent':      '#42f5b3',   # 主体亮绿 — body edges
+    'accent_dim':  '#18a979',   # 暗绿 — solar panels
+    'normal':      '#30d158',
+    'warning':     '#ffb020',   # 琥珀 — tether points
+    'alarm':       '#ff4d5e',
     'value':       '#ffffff',
-    'heading':     '#4fc3f7',   # 蓝 — Z axis / heading
-    'grid':        '#1a237e',   # 深蓝 — reference rings
+    'heading':     '#79b8ff',   # 蓝 — Z axis / heading
+    'grid':        '#2f3740',   # 中性分隔线 — reference rings
     'label_fg':    '#a0a0a0',   # 标签文字
 }
 
